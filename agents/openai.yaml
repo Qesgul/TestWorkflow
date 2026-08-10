@@ -1,0 +1,7 @@
+interface:
+  display_name: "Test Release Workflow"
+  short_description: "提测后闭环：可选用例设计 → 执行准备 → 混合执行"
+  default_prompt: "Use $test-release-workflow to run a trustworthy release test cycle with conditional code review, multi-endpoint Playwright, registered Python checks, recovery, and implementation-risk insights."
+
+policy:
+  allow_implicit_invocation: true
