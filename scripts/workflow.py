@@ -100,20 +100,11 @@ def task_requirements(task: dict) -> list[str]:
     return sorted(set(required))
 
 
-def preflight_errors(task: dict, data: dict | None = None) -> list[str]:
+def preflight_errors(task: dict) -> list[str]:
     preflight_value = task.get("runtime", {}).get("preflight", {})
     status = str(preflight_value.get("status", "")).upper()
     if status == "OUT_OF_SCOPE":
         return [] if preflight_value.get("actual") and values(preflight_value.get("evidence")) else ["OUT_OF_SCOPE preflight requires actual and evidence"]
-    if status == "BLOCKED":
-        errors = []
-        if str(preflight_value.get("actor_role", "")).upper() != "CONTROLLER":
-            errors.append("BLOCKED preflight can only be recorded by CONTROLLER")
-        if str(preflight_value.get("blocker_type", "")).upper() not in BLOCKER_TYPES:
-            errors.append("BLOCKED preflight requires blocker_type EXTERNAL, ENVIRONMENT or PRODUCT_DEFECT")
-        if not preflight_value.get("actual") or not values(preflight_value.get("evidence")) or not values(preflight_value.get("recovery_attempts")):
-            errors.append("BLOCKED preflight requires actual, recovery_attempts and evidence")
-        return errors
     if status != "READY":
         return [f"preflight is not READY: {status or '<empty>'}"]
     verified = values(preflight_value.get("verified_requirements"))
@@ -125,21 +116,7 @@ def preflight_errors(task: dict, data: dict | None = None) -> list[str]:
         and values(item.get("evidence"))
     }
     missing = sorted(set(task_requirements(task)) - verified_ids)
-    errors = ["preflight missing verified requirements: " + ", ".join(missing)] if missing else []
-    if data is not None:
-        entries = {
-            str(item.get("ref")): item
-            for item in data.get("run", {}).get("resource_index", {}).get("entries", [])
-            if isinstance(item, dict) and item.get("ref")
-        }
-        unavailable = sorted({
-            ref for item in task.get("resources", [])
-            for ref in [str(item.get("resource_ref") or item.get("ref") or "").strip()]
-            if ref and str(entries.get(ref, {}).get("status", "")).upper() != "VERIFIED"
-        })
-        if unavailable:
-            errors.append("task resources not VERIFIED in demand index: " + ", ".join(unavailable))
-    return errors
+    return ["preflight missing verified requirements: " + ", ".join(missing)] if missing else []
 
 
 def structure_errors(data: dict) -> list[str]:
@@ -255,8 +232,8 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
     data = load(path)
     task = find_task(data, task_id)
     status = str(value.get("status", "")).upper()
-    if status not in {"READY", "FAILED", "BLOCKED", "OUT_OF_SCOPE"}:
-        raise ValueError("preflight status must be READY, FAILED, BLOCKED or OUT_OF_SCOPE")
+    if status not in {"READY", "FAILED", "OUT_OF_SCOPE"}:
+        raise ValueError("preflight status must be READY, FAILED or OUT_OF_SCOPE")
     if not str(value.get("actual", "")).strip() or not value.get("evidence"):
         raise ValueError("preflight requires actual and evidence")
     contract = value.get("state_contract", {})
@@ -264,18 +241,6 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
         missing = [key for key in ("prepare", "verify", "restore", "escalate") if not contract.get(key)]
         if missing:
             raise ValueError("READY preflight missing state contract: " + ", ".join(missing))
-        entries = {
-            str(item.get("ref")): item
-            for item in data.get("run", {}).get("resource_index", {}).get("entries", [])
-            if isinstance(item, dict) and item.get("ref")
-        }
-        unavailable = sorted({
-            ref for item in task.get("resources", [])
-            for ref in [str(item.get("resource_ref") or item.get("ref") or "").strip()]
-            if ref and str(entries.get(ref, {}).get("status", "")).upper() != "VERIFIED"
-        })
-        if unavailable:
-            raise ValueError("READY preflight requires VERIFIED demand resources: " + ", ".join(unavailable))
         verified = values(value.get("verified_requirements"))
         verified_ids = set()
         for item in verified:
@@ -293,24 +258,9 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
         "verified_requirements": value.get("verified_requirements", []),
         "validated_at": now(),
     }
-    if status == "BLOCKED":
-        task["runtime"]["preflight"].update({
-            "actor_role": "CONTROLLER",
-            "blocker_type": value.get("blocker_type", ""),
-            "recovery_attempts": value.get("recovery_attempts", []),
-        })
     if value.get("channel_id"):
         task["runtime"]["channel_id"] = value["channel_id"]
-    task["runtime"]["status"] = status if status in {"READY", "BLOCKED", "OUT_OF_SCOPE"} else "NEEDS_RECOVERY"
-    if status == "BLOCKED":
-        for cid in task.get("case_ids", []):
-            data.setdefault("results", {})[cid] = {
-                "status": "BLOCKED", "actor_role": "CONTROLLER",
-                "blocker_type": value.get("blocker_type", "EXTERNAL"),
-                "reason": value["actual"],
-                "recovery_attempts": value["recovery_attempts"],
-                "evidence": value["evidence"], "observed_at": now(), "task_id": task_id,
-            }
+    task["runtime"]["status"] = status if status in {"READY", "OUT_OF_SCOPE"} else "NEEDS_RECOVERY"
     if status == "OUT_OF_SCOPE":
         for cid in task.get("case_ids", []):
             data.setdefault("results", {})[cid] = {
@@ -325,8 +275,8 @@ def approve(path: Path, approved_by: str) -> dict:
     data = load(path)
     pending = [
         task["task_id"] for task in data.get("tasks", [])
-        if task.get("runtime", {}).get("preflight", {}).get("status") not in {"READY", "BLOCKED", "OUT_OF_SCOPE"}
-        or preflight_errors(task, data)
+        if task.get("runtime", {}).get("preflight", {}).get("status") not in {"READY", "OUT_OF_SCOPE"}
+        or preflight_errors(task)
     ]
     run = data.get("run", {})
     channels = [item for item in run.get("channels", []) if str(item.get("status", "")).upper() == "READY"]
@@ -590,7 +540,7 @@ def check_data(data: dict, final: bool) -> dict:
     if final and data.get("run", {}).get("status") != "USER_STOPPED":
         if not data.get("run", {}).get("approved"):
             errors.append("run was not approved")
-        not_ready = [task.get("task_id", "") for task in data.get("tasks", []) if preflight_errors(task, data)]
+        not_ready = [task.get("task_id", "") for task in data.get("tasks", []) if preflight_errors(task)]
         if not_ready:
             errors.append("tasks without valid preflight: " + ", ".join(not_ready))
         explored = {item.get("task_id") for item in data.get("explorations", [])}
@@ -605,15 +555,12 @@ def check_data(data: dict, final: bool) -> dict:
     out_of_scope = counts.get("OUT_OF_SCOPE", 0)
     applicable = len(cases) - out_of_scope
     executed = counts.get("PASS", 0) + counts.get("FAIL", 0)
-    terminal = executed + counts.get("BLOCKED", 0)
     return {
         "ok": not errors and not invalid,
         "counts": dict(sorted(counts.items())),
         "applicable": applicable,
         "executed": executed,
         "execution_rate": round(executed / applicable, 4) if applicable else 1.0,
-        "terminal_coverage": round(terminal / applicable, 4) if applicable else 1.0,
-        "verdict_rate": round(executed / applicable, 4) if applicable else 1.0,
         "pending": pending,
         "invalid": invalid,
         "retry": sorted(set(pending) | set(invalid)),
@@ -650,8 +597,7 @@ def build_markdown(data: dict, summary: dict) -> str:
         "# 测试报告", "", f"- 环境：{run.get('environment', '')}", f"- 地址：{run.get('target_url', '')}",
         f"- 状态：{run.get('status', '')}", f"- 用例：{len(data.get('cases', []))}",
         f"- 适用用例：{summary.get('applicable', 0)}", f"- 已执行：{summary.get('executed', 0)}",
-        f"- 可判定率：{summary.get('verdict_rate', 0):.1%}",
-        f"- 终态覆盖率：{summary.get('terminal_coverage', 0):.1%}", "",
+        f"- 执行率：{summary.get('execution_rate', 0):.1%}", "",
         "## 结果汇总", "",
     ]
     for status in ("PASS", "FAIL", "BLOCKED", "OUT_OF_SCOPE", "NOT_RUN"):
@@ -696,8 +642,7 @@ def build_xlsx(path: Path, data: dict, summary: dict) -> None:
         ("发布风险建议", release_advice(data, summary)),
         ("适用用例", summary.get("applicable", 0)),
         ("已执行", summary.get("executed", 0)),
-        ("可判定率", f"{summary.get('verdict_rate', 0):.1%}"),
-        ("终态覆盖率", f"{summary.get('terminal_coverage', 0):.1%}"),
+        ("执行率", f"{summary.get('execution_rate', 0):.1%}"),
     ] + [(status, summary["counts"].get(status, 0)) for status in ("PASS", "FAIL", "BLOCKED", "OUT_OF_SCOPE", "NOT_RUN")]
     for row in rows:
         overview.append(row)
