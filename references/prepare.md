@@ -11,6 +11,29 @@
 
 编排先为任务生成 `requirements`。READY payload 的 `verified_requirements` 必须逐项提供 requirement、实际结果和证据；缺一项就保持 `FAILED/NEEDS_RECOVERY`，不能请求正式执行批准。若任务全部依赖本轮未提供的宿主或端点，标记 `OUT_OF_SCOPE`，不要伪装成 READY 后再批量 BLOCKED。
 
+## 本需求资源索引
+
+每次 Run 在预检前创建一个独立的 `resource_index.json`，只登记本需求实际需要的资源引用和验活结果；不建立跨需求共享夹具，也不复制账号密码、Cookie 或业务数据。资源由 `test-resource-manager` 按需求标签查询，任务只引用索引中的 `ref`。
+
+```json
+{
+  "scope": "DEMAND",
+  "run_id": "run-20260820",
+  "entries": [
+    {"ref": "account:member-a", "kind": "account", "label": "已登录会员", "status": "VERIFIED"},
+    {"ref": "fixture:history-2-images", "kind": "data", "label": "两张历史参考图", "status": "MISSING"}
+  ]
+}
+```
+
+索引缺失只影响引用它的任务；主控应先尝试准备或修复该资源，仍不可用才将相关任务标记为 `BLOCKED`。资源状态、有效期和证据必须写在索引中，不能只写“需要数据”。配置 Run 时传入索引路径：
+
+```powershell
+python scripts\workflow.py configure --manifest <manifest> --payload-file <run-config.json>
+```
+
+其中 `run-config.json` 使用 `resource_index` 字段；账号密码、Cookie 和临时登录脚本不得写入 manifest 或报告。
+
 不要只写“需要实验组”“准备账号 A”。必须说明如何进入、如何判断和如何恢复。主控需亲自跑通方法一次；Runner 后续按相同方法自行准备。
 
 ## 资源与通道

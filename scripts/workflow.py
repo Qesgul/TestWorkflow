@@ -94,10 +94,13 @@ def task_requirements(task: dict) -> list[str]:
         resource_type = str(item.get("type", "OTHER")).strip().upper()
         feature = str(item.get("feature", "")).strip()
         required.append(f"resource:{resource_type}:{feature}" if feature else f"resource:{resource_type}")
+        ref = str(item.get("resource_ref") or item.get("ref") or "").strip()
+        if ref:
+            required.append(f"resource_ref:{ref}")
     return sorted(set(required))
 
 
-def preflight_errors(task: dict) -> list[str]:
+def preflight_errors(task: dict, data: dict | None = None) -> list[str]:
     preflight_value = task.get("runtime", {}).get("preflight", {})
     status = str(preflight_value.get("status", "")).upper()
     if status == "OUT_OF_SCOPE":
@@ -113,7 +116,21 @@ def preflight_errors(task: dict) -> list[str]:
         and values(item.get("evidence"))
     }
     missing = sorted(set(task_requirements(task)) - verified_ids)
-    return ["preflight missing verified requirements: " + ", ".join(missing)] if missing else []
+    errors = ["preflight missing verified requirements: " + ", ".join(missing)] if missing else []
+    if data is not None:
+        entries = {
+            str(item.get("ref")): item
+            for item in data.get("run", {}).get("resource_index", {}).get("entries", [])
+            if isinstance(item, dict) and item.get("ref")
+        }
+        unavailable = sorted({
+            ref for item in task.get("resources", [])
+            for ref in [str(item.get("resource_ref") or item.get("ref") or "").strip()]
+            if ref and str(entries.get(ref, {}).get("status", "")).upper() != "VERIFIED"
+        })
+        if unavailable:
+            errors.append("task resources not VERIFIED in demand index: " + ", ".join(unavailable))
+    return errors
 
 
 def structure_errors(data: dict) -> list[str]:
@@ -144,6 +161,22 @@ def structure_errors(data: dict) -> list[str]:
         errors.append("unmapped cases: " + ", ".join(missing))
     if unknown:
         errors.append("tasks reference unknown cases: " + ", ".join(unknown))
+    resource_index = data.get("run", {}).get("resource_index", {})
+    index_entries = {
+        str(item.get("ref", "")).strip()
+        for item in resource_index.get("entries", [])
+        if isinstance(item, dict) and str(item.get("ref", "")).strip()
+    }
+    missing_resource_refs = sorted({
+        str(item.get("resource_ref") or item.get("ref")).strip()
+        for task in raw_tasks
+        for item in task.get("resources", [])
+        if isinstance(item, dict)
+        and str(item.get("resource_ref") or item.get("ref") or "").strip()
+        and str(item.get("resource_ref") or item.get("ref")).strip() not in index_entries
+    })
+    if resource_index.get("configured") and missing_resource_refs:
+        errors.append("resource refs missing from demand index: " + ", ".join(missing_resource_refs))
     for item in raw_cases:
         cid = case_id(item) or "<missing>"
         if not item.get("compiled_steps"):
@@ -169,6 +202,7 @@ def init_manifest(path: Path) -> dict:
     data["run"].setdefault("environment", "")
     data["run"].setdefault("channels", [])
     data["run"].setdefault("resources", [])
+    data["run"].setdefault("resource_index", {"scope": "DEMAND", "run_id": "", "path": "", "entries": []})
     data["run"].setdefault("interventions", [])
     data.setdefault("results", {})
     data.setdefault("defects", [])
@@ -189,9 +223,13 @@ def init_manifest(path: Path) -> dict:
 def configure(path: Path, value: dict) -> dict:
     data = load(path)
     run = data.setdefault("run", {})
-    for key in ("target_url", "environment", "channels", "resources"):
+    for key in ("target_url", "environment", "channels", "resources", "resource_index"):
         if key in value:
             run[key] = value[key]
+    if "resource_index" in value:
+        if not isinstance(run["resource_index"], dict) or run["resource_index"].get("scope") != "DEMAND":
+            raise ValueError("resource_index must be a demand-scoped object")
+        run["resource_index"]["configured"] = True
     run["configured_at"] = now()
     save(path, data)
     return {"status": "CONFIGURED", "channels": len(run.get("channels", []))}
@@ -217,6 +255,18 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
         missing = [key for key in ("prepare", "verify", "restore", "escalate") if not contract.get(key)]
         if missing:
             raise ValueError("READY preflight missing state contract: " + ", ".join(missing))
+        entries = {
+            str(item.get("ref")): item
+            for item in data.get("run", {}).get("resource_index", {}).get("entries", [])
+            if isinstance(item, dict) and item.get("ref")
+        }
+        unavailable = sorted({
+            ref for item in task.get("resources", [])
+            for ref in [str(item.get("resource_ref") or item.get("ref") or "").strip()]
+            if ref and str(entries.get(ref, {}).get("status", "")).upper() != "VERIFIED"
+        })
+        if unavailable:
+            raise ValueError("READY preflight requires VERIFIED demand resources: " + ", ".join(unavailable))
         verified = values(value.get("verified_requirements"))
         verified_ids = set()
         for item in verified:
@@ -252,7 +302,7 @@ def approve(path: Path, approved_by: str) -> dict:
     pending = [
         task["task_id"] for task in data.get("tasks", [])
         if task.get("runtime", {}).get("preflight", {}).get("status") not in {"READY", "OUT_OF_SCOPE"}
-        or preflight_errors(task)
+        or preflight_errors(task, data)
     ]
     run = data.get("run", {})
     channels = [item for item in run.get("channels", []) if str(item.get("status", "")).upper() == "READY"]
@@ -516,7 +566,7 @@ def check_data(data: dict, final: bool) -> dict:
     if final and data.get("run", {}).get("status") != "USER_STOPPED":
         if not data.get("run", {}).get("approved"):
             errors.append("run was not approved")
-        not_ready = [task.get("task_id", "") for task in data.get("tasks", []) if preflight_errors(task)]
+        not_ready = [task.get("task_id", "") for task in data.get("tasks", []) if preflight_errors(task, data)]
         if not_ready:
             errors.append("tasks without valid preflight: " + ", ".join(not_ready))
         explored = {item.get("task_id") for item in data.get("explorations", [])}
@@ -531,12 +581,15 @@ def check_data(data: dict, final: bool) -> dict:
     out_of_scope = counts.get("OUT_OF_SCOPE", 0)
     applicable = len(cases) - out_of_scope
     executed = counts.get("PASS", 0) + counts.get("FAIL", 0)
+    terminal = executed + counts.get("BLOCKED", 0)
     return {
         "ok": not errors and not invalid,
         "counts": dict(sorted(counts.items())),
         "applicable": applicable,
         "executed": executed,
         "execution_rate": round(executed / applicable, 4) if applicable else 1.0,
+        "terminal_coverage": round(terminal / applicable, 4) if applicable else 1.0,
+        "verdict_rate": round(executed / applicable, 4) if applicable else 1.0,
         "pending": pending,
         "invalid": invalid,
         "retry": sorted(set(pending) | set(invalid)),
@@ -573,7 +626,8 @@ def build_markdown(data: dict, summary: dict) -> str:
         "# 测试报告", "", f"- 环境：{run.get('environment', '')}", f"- 地址：{run.get('target_url', '')}",
         f"- 状态：{run.get('status', '')}", f"- 用例：{len(data.get('cases', []))}",
         f"- 适用用例：{summary.get('applicable', 0)}", f"- 已执行：{summary.get('executed', 0)}",
-        f"- 执行率：{summary.get('execution_rate', 0):.1%}", "",
+        f"- 可判定率：{summary.get('verdict_rate', 0):.1%}",
+        f"- 终态覆盖率：{summary.get('terminal_coverage', 0):.1%}", "",
         "## 结果汇总", "",
     ]
     for status in ("PASS", "FAIL", "BLOCKED", "OUT_OF_SCOPE", "NOT_RUN"):
@@ -618,7 +672,8 @@ def build_xlsx(path: Path, data: dict, summary: dict) -> None:
         ("发布风险建议", release_advice(data, summary)),
         ("适用用例", summary.get("applicable", 0)),
         ("已执行", summary.get("executed", 0)),
-        ("执行率", f"{summary.get('execution_rate', 0):.1%}"),
+        ("可判定率", f"{summary.get('verdict_rate', 0):.1%}"),
+        ("终态覆盖率", f"{summary.get('terminal_coverage', 0):.1%}"),
     ] + [(status, summary["counts"].get(status, 0)) for status in ("PASS", "FAIL", "BLOCKED", "OUT_OF_SCOPE", "NOT_RUN")]
     for row in rows:
         overview.append(row)

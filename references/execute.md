@@ -2,14 +2,14 @@
 
 ## 派发
 
-主控按 manifest 的依赖和顺序，将一个完整任务交给一个已验真的浏览器通道。指令只需包含 manifest 路径、任务 ID、endpoint、状态契约和返回格式。Runner 不直接编辑 manifest。
+主控按 manifest 的依赖和顺序，将一个完整任务交给一个已验真的浏览器通道。任务包必须包含：`case_ids`、`state_contract`、`prepare_steps`、`verify_checks`、`restore_steps`、`resource_refs`、`known_blockers`、`max_attempt_time` 和返回格式。Runner 不直接编辑 manifest。
 
 Runner 必须：
 
 1. 执行 `prepare` 并按 `verify` 验真；
-2. 按任务顺序完成真实交互，不能用 `evaluate()` 或 DOM 存在性替代用户动作；
+2. 按任务顺序逐条完成真实交互；交互用例不得批量 `evaluate()`，也不能用 DOM 存在性替代用户动作；
 3. 对每条用例返回已执行步骤、核心断言的 expected/actual/status 和证据；
-4. 同步观察 UI、接口、控制台、持久化、连续操作及异常恢复，发现可疑点就做最小探索；
+4. 同步观察 UI、接口、控制台、持久化、连续操作及异常恢复，发现可疑点就做一个最小风险探针；
 5. 状态被改变时执行 `restore` 后继续；失败则把现场和已尝试动作交回主控，不自行标记 `BLOCKED`。
 
 主控收到结果后串行写入：
