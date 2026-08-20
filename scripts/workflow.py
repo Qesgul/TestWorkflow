@@ -105,6 +105,15 @@ def preflight_errors(task: dict, data: dict | None = None) -> list[str]:
     status = str(preflight_value.get("status", "")).upper()
     if status == "OUT_OF_SCOPE":
         return [] if preflight_value.get("actual") and values(preflight_value.get("evidence")) else ["OUT_OF_SCOPE preflight requires actual and evidence"]
+    if status == "BLOCKED":
+        errors = []
+        if str(preflight_value.get("actor_role", "")).upper() != "CONTROLLER":
+            errors.append("BLOCKED preflight can only be recorded by CONTROLLER")
+        if str(preflight_value.get("blocker_type", "")).upper() not in BLOCKER_TYPES:
+            errors.append("BLOCKED preflight requires blocker_type EXTERNAL, ENVIRONMENT or PRODUCT_DEFECT")
+        if not preflight_value.get("actual") or not values(preflight_value.get("evidence")) or not values(preflight_value.get("recovery_attempts")):
+            errors.append("BLOCKED preflight requires actual, recovery_attempts and evidence")
+        return errors
     if status != "READY":
         return [f"preflight is not READY: {status or '<empty>'}"]
     verified = values(preflight_value.get("verified_requirements"))
@@ -246,8 +255,8 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
     data = load(path)
     task = find_task(data, task_id)
     status = str(value.get("status", "")).upper()
-    if status not in {"READY", "FAILED", "OUT_OF_SCOPE"}:
-        raise ValueError("preflight status must be READY, FAILED or OUT_OF_SCOPE")
+    if status not in {"READY", "FAILED", "BLOCKED", "OUT_OF_SCOPE"}:
+        raise ValueError("preflight status must be READY, FAILED, BLOCKED or OUT_OF_SCOPE")
     if not str(value.get("actual", "")).strip() or not value.get("evidence"):
         raise ValueError("preflight requires actual and evidence")
     contract = value.get("state_contract", {})
@@ -284,9 +293,24 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
         "verified_requirements": value.get("verified_requirements", []),
         "validated_at": now(),
     }
+    if status == "BLOCKED":
+        task["runtime"]["preflight"].update({
+            "actor_role": "CONTROLLER",
+            "blocker_type": value.get("blocker_type", ""),
+            "recovery_attempts": value.get("recovery_attempts", []),
+        })
     if value.get("channel_id"):
         task["runtime"]["channel_id"] = value["channel_id"]
-    task["runtime"]["status"] = status if status in {"READY", "OUT_OF_SCOPE"} else "NEEDS_RECOVERY"
+    task["runtime"]["status"] = status if status in {"READY", "BLOCKED", "OUT_OF_SCOPE"} else "NEEDS_RECOVERY"
+    if status == "BLOCKED":
+        for cid in task.get("case_ids", []):
+            data.setdefault("results", {})[cid] = {
+                "status": "BLOCKED", "actor_role": "CONTROLLER",
+                "blocker_type": value.get("blocker_type", "EXTERNAL"),
+                "reason": value["actual"],
+                "recovery_attempts": value["recovery_attempts"],
+                "evidence": value["evidence"], "observed_at": now(), "task_id": task_id,
+            }
     if status == "OUT_OF_SCOPE":
         for cid in task.get("case_ids", []):
             data.setdefault("results", {})[cid] = {
@@ -301,7 +325,7 @@ def approve(path: Path, approved_by: str) -> dict:
     data = load(path)
     pending = [
         task["task_id"] for task in data.get("tasks", [])
-        if task.get("runtime", {}).get("preflight", {}).get("status") not in {"READY", "OUT_OF_SCOPE"}
+        if task.get("runtime", {}).get("preflight", {}).get("status") not in {"READY", "BLOCKED", "OUT_OF_SCOPE"}
         or preflight_errors(task, data)
     ]
     run = data.get("run", {})
