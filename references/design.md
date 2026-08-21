@@ -23,6 +23,23 @@
 - 利用自然状态流转，例如“未曝光 → 已曝光”“无领域 → 已选择领域”，避免重复造账号和重置。
 - 每条原始用例、步骤和断言必须可溯源；重排不能删除或改写覆盖基线。
 
+编排时为每条用例推导 `capabilities`，至少覆盖端点、登录态、数据态、输入类型、提交/结果、网络和隔离。能力必须保留来源步骤或断言；任务只能合并能力集合完全相同且可连续恢复的用例。比如纯文本边界不能和底图提交、接口响应放进同一任务。
+
+任务至少登记：
+
+```json
+{
+  "capabilities": ["ENDPOINT:PLUGIN", "AUTH:LOGIN", "INPUT:TEXT", "ACTION:SUBMIT"],
+  "account_profiles": [
+    {"role": "primary", "resource_ref": "account:plugin-login"}
+  ]
+}
+```
+
+如果用例需要两个账号，必须登记两个不同的 `account_profiles`；如果端点是本轮不支持的 HOST_BRIDGE，应在预检阶段标记 `OUT_OF_SCOPE`，不得先标记 READY。
+
+账号不仅要区分数量，还要区分业务角色。会员/非会员、不同会员档位、不同权限或不同数据状态必须在 profile 中声明 `membership`、`required_tags` 等契约；账号标签不满足契约时，任务必须拆分或保持 NEEDS_RECOVERY，不能将错误账号组合标记为 READY。
+
 输出 `execution-plan.xlsx` 与 `execution-manifest.json`。随后初始化唯一运行状态：
 
 ```powershell

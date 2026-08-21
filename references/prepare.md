@@ -26,7 +26,7 @@
 }
 ```
 
-索引缺失只影响引用它的任务；主控应先尝试准备或修复该资源，仍不可用才将相关任务标记为 `BLOCKED`。资源状态、有效期和证据必须写在索引中，不能只写“需要数据”。配置 Run 时传入索引路径：
+索引缺失只影响引用它的任务；主控必须先判断资源是否可构造、可复用或可从账号池获取，再尝试准备或修复。`VERIFIED` 才能进入 READY；`MISSING/UNKNOWN` 必须保持 NEEDS_RECOVERY，`OUT_OF_SCOPE` 直接在预检阶段转为 OUT_OF_SCOPE。只有恢复动作耗尽仍不可用，才将相关任务标记为 BLOCKED；资源状态、有效期和证据必须写在索引中，不能只写“需要数据”。配置 Run 时传入索引路径：
 
 ```powershell
 python scripts\workflow.py configure --manifest <manifest> --payload-file <run-config.json>
@@ -39,6 +39,7 @@ python scripts\workflow.py configure --manifest <manifest> --payload-file <run-c
 ## 资源与通道
 
 - 账号、Cookie/storage state 和测试文件通过 `test-resource-manager` 获取。先从任务推导账号特征；无匹配或无法登录时再向用户索取，用户提供后按资源管理规范登记。
+- 账号资源验真不仅检查登录成功，还要核对 `membership`、会员档位、权限和 `required_tags`；若账号角色与任务契约不符，记录为编排错误并退回重排，不得归入 BLOCKED。
 - 数据库、Redis、接口造数或清理只能使用已确认环境和已登记脚本；不可逆或范围不清的操作必须再次请求授权。
 - 每个 Playwright MCP endpoint 都要实际打开目标 URL、执行一个无副作用操作并验证身份独立。一个 endpoint 只绑定一个 Runner。
 - 设备切量必须通过独立浏览器数据和可见 UI/接口标志验真；不能用标签页冒充不同设备。
@@ -70,9 +71,17 @@ READY payload 至少包含：
   "evidence": ["evidence/preflight-task-id.png"],
   "verified_requirements": [
     {"requirement": "endpoint:WEB", "actual": "目标页已打开", "evidence": ["browser:url"]}
-  ]
+  ],
+  "probe": {
+    "key": "endpoint:WEB|auth:LOGIN|group:EXPERIMENT|data:EMPTY",
+    "checks": ["目标 URL", "登录/分组标识", "关键入口可见"],
+    "duration_ms": 4200,
+    "reused": false
+  }
 }
 ```
+
+`probe` 是任务级能力探针，不是每条用例的额外等待：同一 `key` 的任务只执行一次，后续任务复用结果；首次探针只做无副作用的最小检查，预算上限 30 秒，通常应在数秒内完成。探针失败只允许恢复后重试一次，仍失败才交回主控；复用时填写 `reused: true` 和 `source_key`。超过预算必须优化检查或拆分能力，不得把固定 sleep 加进每条用例。
 
 所有任务 READY 后，向用户展示范围、任务顺序、账号/数据、通道分配、状态方法和风险操作，并只请求一次正式执行批准。获批后记录：
 

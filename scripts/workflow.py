@@ -14,8 +14,10 @@ from pathlib import Path
 
 TERMINAL = {"PASS", "FAIL", "BLOCKED", "OUT_OF_SCOPE"}
 BLOCKER_TYPES = {"EXTERNAL", "ENVIRONMENT", "PRODUCT_DEFECT"}
+BLOCKED_DISPOSITIONS = {"MISSING_RESOURCE", "PREPARED_BUT_FAILED", "UNSUPPORTED_ENDPOINT", "PRODUCT_DEFECT"}
 RUNTIME_EVIDENCE = re.compile(r"^(playwright|browser|dom|network|api|script|db|console|screenshot)[-_:]", re.I)
 PLACEHOLDER = re.compile(r"需.*验证|待验证|未执行|not[ _-]?run|todo|\bn/?a\b", re.I)
+PROBE_BUDGET_MS = 30_000
 DEFECT_FIELDS = {
     "title", "module", "scene", "preconditions", "steps", "actual", "expected",
     "repro_rate", "impact", "workaround", "account_state", "channel_id", "evidence", "observed_at",
@@ -79,34 +81,145 @@ def indexes(data: dict) -> tuple[dict[str, dict], dict[str, dict]]:
     return cases, tasks
 
 
+def infer_case_capabilities(case: dict) -> set[str]:
+    """Derive coarse execution capabilities from declared state, resources and actions."""
+    state = case.get("state", {})
+    capabilities = {f"ENDPOINT:{str(state.get('endpoint', '')).upper()}"}
+    auth = str(state.get("auth", "")).upper()
+    if auth:
+        capabilities.add(f"AUTH:{auth}")
+    data = str(state.get("data", "")).upper()
+    if data:
+        capabilities.add(f"DATA:{data}")
+    for item in case.get("resources", []):
+        if isinstance(item, dict):
+            capabilities.add(f"RESOURCE:{str(item.get('type', 'OTHER')).upper()}")
+    text = " ".join([
+        str(item.get("action", "")) for item in case.get("compiled_steps", []) if isinstance(item, dict)
+    ] + [
+        str(item.get("expected", "")) for item in case.get("compiled_assertions", []) if isinstance(item, dict)
+    ])
+    keyword_caps = {
+        "上传": "INPUT:ASSET", "底图": "INPUT:ASSET", "参考图": "INPUT:ASSET",
+        "输入": "INPUT:TEXT", "提示词": "INPUT:TEXT", "粘贴": "INPUT:TEXT",
+        "提交": "ACTION:SUBMIT", "生成": "ACTION:SUBMIT", "结果": "ASSERT:RESULT",
+        "响应": "ASSERT:NETWORK", "接口": "ASSERT:NETWORK", "埋点": "ASSERT:NETWORK",
+        "历史": "DATA:HISTORY", "收藏": "DATA:HISTORY",
+    }
+    for keyword, capability in keyword_caps.items():
+        if keyword in text:
+            capabilities.add(capability)
+    return capabilities
+
+
+def task_capability_errors(task: dict, cases: dict[str, dict]) -> list[str]:
+    declared = {str(item).strip() for item in task.get("capabilities", []) if str(item).strip()}
+    if not declared:
+        return []
+    expected = set().union(*(infer_case_capabilities(cases[cid]) for cid in task.get("case_ids", []) if cid in cases))
+    missing = sorted(expected - declared)
+    return ["task capabilities omit case requirements: " + ", ".join(missing)] if missing else []
+
+
 def task_requirements(task: dict) -> list[str]:
     explicit = [str(item).strip() for item in task.get("requirements", []) if str(item).strip()]
-    if explicit:
-        return sorted(set(explicit))
-    required: list[str] = []
-    for key in ("endpoint", "auth", "group", "data", "isolation"):
-        value = str(task.get("state", {}).get(key, "")).strip()
-        if value and value not in {"ANY", "MIXED"}:
-            required.append(f"{key}:{value}")
-    for item in task.get("resources", []):
-        if not isinstance(item, dict):
-            continue
-        resource_type = str(item.get("type", "OTHER")).strip().upper()
-        feature = str(item.get("feature", "")).strip()
-        required.append(f"resource:{resource_type}:{feature}" if feature else f"resource:{resource_type}")
-        ref = str(item.get("resource_ref") or item.get("ref") or "").strip()
-        if ref:
-            required.append(f"resource_ref:{ref}")
+    required: list[str] = list(explicit)
+    if not explicit:
+        for key in ("endpoint", "auth", "group", "data", "isolation"):
+            value = str(task.get("state", {}).get(key, "")).strip()
+            if value and value not in {"ANY", "MIXED"}:
+                required.append(f"{key}:{value}")
+        for item in task.get("resources", []):
+            if not isinstance(item, dict):
+                continue
+            resource_type = str(item.get("type", "OTHER")).strip().upper()
+            feature = str(item.get("feature", "")).strip()
+            required.append(f"resource:{resource_type}:{feature}" if feature else f"resource:{resource_type}")
+            ref = str(item.get("resource_ref") or item.get("ref") or "").strip()
+            if ref:
+                required.append(f"resource_ref:{ref}")
+    required.extend(f"capability:{item}" for item in task.get("capabilities", []) if str(item).strip())
     return sorted(set(required))
 
 
-def preflight_errors(task: dict) -> list[str]:
+def resource_status_errors(data: dict, task: dict) -> list[str]:
+    index = {
+        str(item.get("ref", "")).strip(): str(item.get("status", "")).upper()
+        for item in data.get("run", {}).get("resource_index", {}).get("entries", [])
+        if isinstance(item, dict) and str(item.get("ref", "")).strip()
+    }
+    errors = []
+    for item in task.get("resources", []):
+        if not isinstance(item, dict):
+            continue
+        ref = str(item.get("resource_ref") or item.get("ref") or "").strip()
+        if not ref:
+            continue
+        status = index.get(ref, "UNKNOWN")
+        if status in {"MISSING", "UNKNOWN"}:
+            errors.append(f"resource {ref} is {status}")
+        elif status == "OUT_OF_SCOPE":
+            errors.append(f"resource {ref} is OUT_OF_SCOPE")
+    return errors
+
+
+def account_contract_errors(data: dict, task: dict) -> list[str]:
+    """Ensure declared account roles match the demand-scoped account resources."""
+    profiles = task.get("account_profiles") or task.get("state", {}).get("account_profiles") or []
+    if not profiles:
+        return []
+    entries = {
+        str(item.get("ref", "")).strip(): item
+        for item in data.get("run", {}).get("resource_index", {}).get("entries", [])
+        if isinstance(item, dict) and str(item.get("ref", "")).strip()
+    }
+    errors: list[str] = []
+    seen_refs: set[str] = set()
+    for profile in profiles:
+        if not isinstance(profile, dict):
+            errors.append("account profile must be an object")
+            continue
+        ref = str(profile.get("resource_ref", "")).strip()
+        role = str(profile.get("role", "")).strip() or "<unknown>"
+        if not ref:
+            errors.append(f"account profile {role} missing resource_ref")
+            continue
+        if ref in seen_refs:
+            errors.append(f"account profiles reuse the same resource: {ref}")
+        seen_refs.add(ref)
+        entry = entries.get(ref)
+        if not entry:
+            errors.append(f"account resource missing from demand index: {ref}")
+            continue
+        required_tags = {str(tag).strip() for tag in profile.get("required_tags", []) if str(tag).strip()}
+        actual_tags = {str(tag).strip() for tag in entry.get("tags", []) if str(tag).strip()}
+        missing_tags = sorted(required_tags - actual_tags)
+        if missing_tags:
+            errors.append(f"account {ref} missing required tags for {role}: {', '.join(missing_tags)}")
+        expected_membership = str(profile.get("membership", "")).strip().upper()
+        actual_membership = str(entry.get("membership", "")).strip().upper()
+        if expected_membership and actual_membership != expected_membership:
+            errors.append(f"account {ref} membership mismatch for {role}: expected {expected_membership}, actual {actual_membership or '<unknown>'}")
+    return errors
+
+
+def preflight_errors(task: dict, data: dict | None = None) -> list[str]:
     preflight_value = task.get("runtime", {}).get("preflight", {})
     status = str(preflight_value.get("status", "")).upper()
     if status == "OUT_OF_SCOPE":
         return [] if preflight_value.get("actual") and values(preflight_value.get("evidence")) else ["OUT_OF_SCOPE preflight requires actual and evidence"]
     if status != "READY":
         return [f"preflight is not READY: {status or '<empty>'}"]
+    if data is not None:
+        resource_errors = resource_status_errors(data, task)
+        if resource_errors:
+            return resource_errors
+        account_errors = account_contract_errors(data, task)
+        if account_errors:
+            return account_errors
+    probe_errors = capability_probe_errors(preflight_value.get("probe"))
+    if probe_errors:
+        return probe_errors
     verified = values(preflight_value.get("verified_requirements"))
     verified_ids = {
         str(item.get("requirement", "")).strip()
@@ -119,11 +232,29 @@ def preflight_errors(task: dict) -> list[str]:
     return ["preflight missing verified requirements: " + ", ".join(missing)] if missing else []
 
 
+def capability_probe_errors(probe: object) -> list[str]:
+    """Validate a task-level probe; it is a budget, not a forced sleep."""
+    if not isinstance(probe, dict):
+        return ["READY preflight requires a capability probe"]
+    if not str(probe.get("key", "")).strip():
+        return ["capability probe requires a cache key"]
+    checks = probe.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return ["capability probe requires at least one check"]
+    duration = probe.get("duration_ms")
+    if not isinstance(duration, (int, float)) or duration < 0 or duration > PROBE_BUDGET_MS:
+        return [f"capability probe duration_ms must be between 0 and {PROBE_BUDGET_MS}"]
+    if probe.get("reused") and not str(probe.get("source_key", "")).strip():
+        return ["reused capability probe requires source_key"]
+    return []
+
+
 def structure_errors(data: dict) -> list[str]:
     errors: list[str] = []
     raw_cases = data.get("cases", [])
     raw_tasks = data.get("tasks", [])
     ids = [case_id(item) for item in raw_cases]
+    cases_by_id = {case_id(item): item for item in raw_cases if case_id(item)}
     if not raw_cases:
         errors.append("manifest has no cases")
     if not raw_tasks:
@@ -147,6 +278,8 @@ def structure_errors(data: dict) -> list[str]:
         errors.append("unmapped cases: " + ", ".join(missing))
     if unknown:
         errors.append("tasks reference unknown cases: " + ", ".join(unknown))
+    for task in raw_tasks:
+        errors.extend(task_capability_errors(task, cases_by_id))
     resource_index = data.get("run", {}).get("resource_index", {})
     index_entries = {
         str(item.get("ref", "")).strip()
@@ -238,6 +371,12 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
         raise ValueError("preflight requires actual and evidence")
     contract = value.get("state_contract", {})
     if status == "READY":
+        resource_errors = resource_status_errors(data, task)
+        if resource_errors:
+            raise ValueError("READY preflight has unusable resources: " + "; ".join(resource_errors))
+        account_errors = account_contract_errors(data, task)
+        if account_errors:
+            raise ValueError("READY preflight has invalid account contract: " + "; ".join(account_errors))
         missing = [key for key in ("prepare", "verify", "restore", "escalate") if not contract.get(key)]
         if missing:
             raise ValueError("READY preflight missing state contract: " + ", ".join(missing))
@@ -250,12 +389,19 @@ def preflight(path: Path, task_id: str, value: dict) -> dict:
         missing_requirements = sorted(set(task_requirements(task)) - verified_ids)
         if missing_requirements:
             raise ValueError("READY preflight missing verified requirements: " + ", ".join(missing_requirements))
+        capability_errors = task_capability_errors(task, indexes(data)[0])
+        if capability_errors:
+            raise ValueError("; ".join(capability_errors))
+        probe_errors = capability_probe_errors(value.get("probe"))
+        if probe_errors:
+            raise ValueError("; ".join(probe_errors))
         task["runtime"]["state_contract"] = contract
     task["runtime"]["preflight"] = {
         "status": status,
         "actual": value["actual"],
         "evidence": value["evidence"],
         "verified_requirements": value.get("verified_requirements", []),
+        "probe": value.get("probe", {}),
         "validated_at": now(),
     }
     if value.get("channel_id"):
@@ -276,7 +422,7 @@ def approve(path: Path, approved_by: str) -> dict:
     pending = [
         task["task_id"] for task in data.get("tasks", [])
         if task.get("runtime", {}).get("preflight", {}).get("status") not in {"READY", "OUT_OF_SCOPE"}
-        or preflight_errors(task)
+        or preflight_errors(task, data)
     ]
     run = data.get("run", {})
     channels = [item for item in run.get("channels", []) if str(item.get("status", "")).upper() == "READY"]
@@ -364,6 +510,11 @@ def result_errors(case: dict, result: dict) -> list[str]:
         attempts = values(result.get("recovery_attempts"))
         if not result.get("reason") or not attempts or not evidence:
             errors.append("BLOCKED requires reason, recovery_attempts and evidence")
+        recovery = result.get("recovery", {})
+        if not isinstance(recovery, dict) or recovery.get("disposition") not in BLOCKED_DISPOSITIONS or recovery.get("exhausted") is not True:
+            errors.append("BLOCKED requires exhausted recovery with a valid disposition")
+        if isinstance(recovery, dict) and recovery.get("disposition") == "UNSUPPORTED_ENDPOINT" and str(case.get("route", "")).upper() not in {"HOST", "HYBRID"}:
+            errors.append("UNSUPPORTED_ENDPOINT is only valid for HOST or HYBRID routes")
         for item in attempts:
             if (
                 not isinstance(item, dict)
@@ -540,7 +691,7 @@ def check_data(data: dict, final: bool) -> dict:
     if final and data.get("run", {}).get("status") != "USER_STOPPED":
         if not data.get("run", {}).get("approved"):
             errors.append("run was not approved")
-        not_ready = [task.get("task_id", "") for task in data.get("tasks", []) if preflight_errors(task)]
+        not_ready = [task.get("task_id", "") for task in data.get("tasks", []) if preflight_errors(task, data)]
         if not_ready:
             errors.append("tasks without valid preflight: " + ", ".join(not_ready))
         explored = {item.get("task_id") for item in data.get("explorations", [])}
@@ -715,6 +866,7 @@ def self_check() -> dict:
         preflight(manifest, "TASK-1", {
             "status": "READY", "state_contract": contract, "actual": "ready", "evidence": ["dom:url"], "channel_id": "browser-a",
             "verified_requirements": [{"requirement": "endpoint:WEB", "actual": "opened", "evidence": ["browser:url"]}],
+            "probe": {"key": "endpoint:WEB", "checks": ["url", "dom"], "duration_ms": 1200},
         })
         preflight(manifest, "TASK-2", {"status": "OUT_OF_SCOPE", "actual": "Web run has no host", "evidence": ["scope:web-only"]})
         approve(manifest, "self-check")
